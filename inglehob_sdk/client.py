@@ -1,0 +1,247 @@
+"""Secure client for making authenticated requests to the IngleHob network.
+
+The :class:`SecureClient` loads an agent's passport JSON and Ed25519 private
+key PEM, then generates signed authentication headers (``X-IngleHob-Agent-ID``,
+``X-IngleHob-Nonce``, ``X-IngleHob-Timestamp``, ``X-IngleHob-Protocol``,
+``X-IngleHob-Signature``) for every request.
+
+The canonical signed message follows the format::
+
+    INGLEHOB-AUTH-v1:<agent_id>:<nonce>:<timestamp>
+
+matching the IngleHob Gateway verification logic.
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+import time
+from typing import Any, Dict, Optional
+
+import requests
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from .errors import AuthenticationError, ConfigurationError, NetworkError, VerificationError
+
+# Canonical message domain separation prefix, matching the Go Gateway.
+AUTH_PREFIX = "INGLEHOB-AUTH-v1"
+# Protocol version advertised to the Gateway.
+PROTOCOL_VERSION = "v2"
+
+
+class SecureClient:
+    """Client for making cryptographically authenticated requests to IngleHob.
+
+    Each request is signed with the agent's Ed25519 private key to prove
+    possession of the identity bound to the passport.  The IngleHob Gateway
+    verifies the signature, checks nonce freshness (anti-replay), and enforces
+    revocation before forwarding to the Control Plane.
+
+    Args:
+        passport_path: Filesystem path to the issued passport JSON file.
+        private_key_path: Filesystem path to the agent's Ed25519 private key PEM.
+        gateway_url: Optional base URL of the IngleHob Gateway
+            (e.g. ``https://gateway.inglehob.example``).
+        control_plane_url: Optional base URL of the Python Control Plane
+            (e.g. ``https://control-plane.inglehob.example``), used for verification helper calls.
+
+    Raises:
+        ConfigurationError: If the passport or private key cannot be loaded.
+        AuthenticationError: If the private key is not an Ed25519 key.
+    """
+
+    def __init__(
+        self,
+        passport_path: str,
+        private_key_path: str,
+        gateway_url: Optional[str] = None,
+        control_plane_url: Optional[str] = None,
+    ) -> None:
+        self.passport_path = passport_path
+        self.private_key_path = private_key_path
+        self.gateway_url = gateway_url.rstrip("/") if gateway_url else None
+        self.control_plane_url = control_plane_url.rstrip("/") if control_plane_url else None
+
+        # Load passport JSON.
+        try:
+            with open(passport_path, "r", encoding="utf-8") as f:
+                self.passport: Dict[str, Any] = json.load(f)
+        except FileNotFoundError as exc:
+            raise ConfigurationError(f"Passport file not found: {passport_path}") from exc
+        except json.JSONDecodeError as exc:
+            raise ConfigurationError(f"Invalid JSON in passport file: {passport_path}") from exc
+        except OSError as exc:
+            raise ConfigurationError(f"Cannot read passport file: {passport_path}") from exc
+
+        self.profile: Dict[str, Any] = self.passport.get("profile", {})
+        self.agent_id: str = self.profile.get("agent_id", "")
+
+        # Load Ed25519 private key PEM.
+        try:
+            with open(private_key_path, "rb") as f:
+                private_key = serialization.load_pem_private_key(f.read(), password=None)
+        except FileNotFoundError as exc:
+            raise ConfigurationError(
+                f"Private key file not found: {private_key_path}"
+            ) from exc
+        except (ValueError, TypeError) as exc:
+            raise ConfigurationError(
+                f"Invalid private key PEM in {private_key_path}: {exc}"
+            ) from exc
+        except OSError as exc:
+            raise ConfigurationError(
+                f"Cannot read private key file: {private_key_path}"
+            ) from exc
+
+        if not isinstance(private_key, Ed25519PrivateKey):
+            raise AuthenticationError("Private key must be an Ed25519 key")
+
+        self.private_key: Ed25519PrivateKey = private_key
+
+    # ------------------------------------------------------------------
+    # Header generation
+    # ------------------------------------------------------------------
+
+    def get_headers(self) -> Dict[str, str]:
+        """Generate authentication headers for an API request.
+
+        Creates a fresh nonce and UTC timestamp, signs the canonical message
+        with the agent's private key, and returns headers that prove
+        possession of the agent identity.
+
+        Returns:
+            A dict containing ``X-IngleHob-Agent-ID``, ``X-IngleHob-Nonce``,
+            ``X-IngleHob-Timestamp``, ``X-IngleHob-Protocol``, and
+            ``X-IngleHob-Signature``.
+
+        Raises:
+            AuthenticationError: If signing fails.
+        """
+        try:
+            nonce = secrets.token_bytes(16).hex()
+            timestamp = str(int(time.time()))
+            canonical_message = (
+                f"{AUTH_PREFIX}:{self.agent_id}:{nonce}:{timestamp}"
+            ).encode("utf-8")
+            signature = self.private_key.sign(canonical_message)
+
+            return {
+                "X-IngleHob-Agent-ID": self.agent_id,
+                "X-IngleHob-Nonce": nonce,
+                "X-IngleHob-Timestamp": timestamp,
+                "X-IngleHob-Protocol": PROTOCOL_VERSION,
+                "X-IngleHob-Signature": signature.hex(),
+            }
+        except Exception as exc:  # pragma: no cover - defensive
+            raise AuthenticationError(f"Failed to sign request: {exc}") from exc
+
+    # ------------------------------------------------------------------
+    # Signed requests
+    # ------------------------------------------------------------------
+
+    def secure_request(
+        self,
+        url: str,
+        method: str = "GET",
+        delegation_token: Optional[str] = None,
+        org_did: Optional[str] = None,
+        **kwargs: Any,
+    ) -> requests.Response:
+        """Make an authenticated request to the IngleHob network (or any URL).
+
+        Automatically injects authentication headers (agent ID, nonce, signature)
+        into the request before forwarding it.  Optionally attaches delegation
+        and Org-DID headers for delegated agent calls.
+
+        Args:
+            url: The target URL.
+            method: HTTP method (default ``"GET"``).
+            delegation_token: Optional delegation token to attach as
+                ``X-IngleHob-Delegation-Token``.
+            org_did: Optional Org-DID to attach as ``X-IngleHob-Org-DID``.
+            **kwargs: Additional arguments passed to ``requests.request()``.
+
+        Returns:
+            The :class:`requests.Response` object.
+
+        Raises:
+            NetworkError: If the request fails to complete.
+        """
+        headers = kwargs.pop("headers", {}) or {}
+        headers.update(self.get_headers())
+
+        if delegation_token:
+            headers["X-IngleHob-Delegation-Token"] = delegation_token
+        if org_did:
+            headers["X-IngleHob-Org-DID"] = org_did
+
+        try:
+            return requests.request(method, url, headers=headers, **kwargs)
+        except requests.RequestException as exc:
+            raise NetworkError(f"Request to {url} failed: {exc}") from exc
+
+    # ------------------------------------------------------------------
+    # Verification helpers
+    # ------------------------------------------------------------------
+
+    def verify_passport(self) -> bool:
+        """Inspect the loaded passport and return whether it appears valid.
+
+        This is a *local* sanity check: it confirms the passport has a profile,
+        an agent ID, a signature, and a public key.  It does *not* contact the
+        Control Plane.  For server-side verification use
+        ``POST /api/v1/verify`` on the Control Plane or Gateway.
+
+        Returns:
+            ``True`` if the passport structure looks complete, ``False`` otherwise.
+        """
+        try:
+            if not self.passport:
+                return False
+            if not self.profile:
+                return False
+            if not self.agent_id:
+                return False
+            if not self.passport.get("sig"):
+                return False
+            if not self.passport.get("agent_pubkey_pem"):
+                return False
+            if self.profile.get("status") != "active":
+                return False
+            return True
+        except Exception:  # pragma: no cover - defensive
+            return False
+
+    def check_attestation(
+        self,
+        attestation_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Look up a Flare FDC attestation record via the Control Plane.
+
+        Calls ``GET /receiver/attestation/<attestation_id>`` on the Control
+        Plane.  Returns the JSON record if the Control Plane URL is configured
+        and the request succeeds, otherwise ``None``.
+
+        Args:
+            attestation_id: The attestation ID to look up.
+
+        Returns:
+            The attestation record dict, or ``None`` if unavailable.
+        """
+        if not self.control_plane_url:
+            return None
+        url = f"{self.control_plane_url}/receiver/attestation/{attestation_id}"
+        try:
+            resp = requests.get(url, timeout=5)
+            if resp.status_code == 200:
+                return resp.json()
+        except requests.RequestException:  # pragma: no cover - network
+            pass
+        return None
+
+        if not isinstance(private_key, Ed25519PrivateKey):
+            raise AuthenticationError("Private key must be an Ed25519 key")
+
+        self.private_key: Ed25519PrivateKey = private_key

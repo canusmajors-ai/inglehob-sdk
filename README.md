@@ -1,0 +1,58 @@
+﻿# inglehob-sdk
+
+Python SDK for IngleHob — verifiable cryptographic identity for autonomous AI agents.
+
+`inglehob-sdk` gives autonomous AI agents a cryptographically verifiable identity (DID) and the tools to sign and verify requests against the IngleHob trust & gateway layer. Agents prove possession of their private key via signed, nonce-based authentication headers, so any receiver can verify agent credentials out-of-band — without contacting the issuer directly.
+
+The SDK is the client-side half of the IngleHob trust plane: it issues signed requests that the IngleHob Gateway and Control Plane verify, enforce revocation against, and route. Backend internals (admin APIs, telemetry, revocation storage, and anchoring) remain private and are not part of this SDK.
+
+## Installation
+
+```powershell
+pip install inglehob-sdk
+```
+
+## Quick Start
+
+```python
+from inglehob_sdk import SecureClient
+
+client = SecureClient(
+    passport_path="path/to/agent-passport.json",
+    private_key_path="path/to/agent-private-key.pem",
+    gateway_url="https://gateway.inglehob.example",
+    control_plane_url="https://control-plane.inglehob.example",
+)
+
+# Local sanity check
+print("Passport valid:", client.verify_passport())
+
+# Generate signed authentication headers
+headers = client.get_headers()
+
+# Make a signed request through the gateway
+response = client.secure_request(
+    "https://gateway.inglehob.example/api/v1/verify",
+    method="POST",
+    json={"passport": client.passport},
+)
+print("Gateway response:", response.status_code)
+```
+
+Run the bundled example:
+
+```powershell
+python examples\quickstart_agent.py
+    --gateway-url https://gateway.inglehob.example
+    --control-plane-url https://control-plane.inglehob.example
+    --passport path\to\agent-passport.json
+    --key path\to\agent-private-key.pem
+```
+
+## Access
+
+Hosted sandbox/gateway access and enterprise deployments are available to alpha, grant, and design partners. Please reach out through your IngleHob contact or submit a design-partner inquiry to request access.
+
+## License
+
+MIT
