@@ -39,6 +39,9 @@ Returns a dict containing:
 Make an authenticated request. Automatically injects authentication headers.
 Optionally attaches delegation and Org-DID headers.
 
+- Uses a `requests.Session` with retry logic (3 retries with exponential backoff) for transient `502`, `503`, and `504` responses.
+- Default timeout is `10` seconds; override via `kwargs["timeout"]`.
+
 ### `SecureClient.verify_passport() -> bool`
 
 Local sanity check. Confirms the passport has a profile, agent ID, signature,

@@ -20,6 +20,8 @@ import time
 from typing import Any, Dict, Optional
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -29,6 +31,14 @@ from .errors import AuthenticationError, ConfigurationError, NetworkError, Verif
 AUTH_PREFIX = "INGLEHOB-AUTH-v1"
 # Protocol version advertised to the Gateway.
 PROTOCOL_VERSION = "v2"
+# Scope syntax: lowercase snake_case identifiers, e.g. "read_data", "write_data".
+VALID_SCOPE_PATTERN = r"^[a-z][a-z0-9_]*$"
+# Max request size in bytes, matching the Go Gateway BodyLimit and Flask MAX_CONTENT_LENGTH.
+MAX_REQUEST_SIZE = 10 * 1024  # 10KB
+# ISO-8601 UTC format for expires_at fields, matching the Python Control Plane (app.py).
+EXPIRY_FORMAT = "ISO-8601 UTC"
+# Default HTTP timeout in seconds for SDK requests.
+DEFAULT_TIMEOUT = 10
 
 
 class SecureClient:
@@ -63,6 +73,20 @@ class SecureClient:
         self.private_key_path = private_key_path
         self.gateway_url = gateway_url.rstrip("/") if gateway_url else None
         self.control_plane_url = control_plane_url.rstrip("/") if control_plane_url else None
+
+        # Build a requests session with retry logic for transient errors
+        # (502, 503, 504) and connection errors, with exponential backoff.
+        retry = Retry(
+            total=3,
+            backoff_factor=0.5,
+            status_forcelist={502, 503, 504},
+            allowed_methods={"GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"},
+            raise_on_status=False,
+        )
+        adapter = HTTPAdapter(max_retries=retry)
+        self._session = requests.Session()
+        self._session.mount("http://", adapter)
+        self._session.mount("https://", adapter)
 
         # Load passport JSON.
         try:
@@ -177,8 +201,11 @@ class SecureClient:
         if org_did:
             headers["X-IngleHob-Org-DID"] = org_did
 
+        # Default timeout of 10s; callers can override via kwargs["timeout"].
+        kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
+
         try:
-            return requests.request(method, url, headers=headers, **kwargs)
+            return self._session.request(method, url, headers=headers, **kwargs)
         except requests.RequestException as exc:
             raise NetworkError(f"Request to {url} failed: {exc}") from exc
 
@@ -240,8 +267,3 @@ class SecureClient:
         except requests.RequestException:  # pragma: no cover - network
             pass
         return None
-
-        if not isinstance(private_key, Ed25519PrivateKey):
-            raise AuthenticationError("Private key must be an Ed25519 key")
-
-        self.private_key: Ed25519PrivateKey = private_key

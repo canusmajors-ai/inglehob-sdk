@@ -15,6 +15,8 @@ Example::
     response = client.secure_request("https://gateway.inglehob.example/api/v1/verify")
 """
 
+__version__ = "0.11.0"
+
 from .client import SecureClient
 from .errors import (
     AuthenticationError,
@@ -31,4 +33,5 @@ __all__ = [
     "ConfigurationError",
     "NetworkError",
     "VerificationError",
+    "__version__",
 ]

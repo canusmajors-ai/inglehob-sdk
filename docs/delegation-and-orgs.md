@@ -5,7 +5,7 @@ How organization-scoped requests and agent-to-agent delegation work with
 
 ## Organization DIDs
 
-Organization DIDs follow the format `avalon:org:<uuid>`. Organizations can have
+Organization DIDs follow the format `inglehob:org:<uuid>`. Organizations can have
 parent/child hierarchies. When an organization is revoked, revocation cascades
 to descendant organizations and their member agents.
 
@@ -41,7 +41,7 @@ response = client.secure_request(
     method="POST",
     json={"passport": client.passport},
     delegation_token="del-abc123",
-    org_did="avalon:org:def456",
+    org_did="inglehob:org:def456",
 )
 ```
 

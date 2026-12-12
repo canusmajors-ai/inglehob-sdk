@@ -49,6 +49,8 @@ python examples\quickstart_agent.py
     --key path\to\agent-private-key.pem
 ```
 
+> Replace `gateway.inglehob.example` with your deployment URL (e.g. `https://api.inglehob.dev`) or set the `INGLEHOB_URL` environment variable. URLs in examples are placeholders.
+
 ## Access
 
 Hosted sandbox/gateway access and enterprise deployments are available to alpha, grant, and design partners. Please reach out through your IngleHob contact or submit a design-partner inquiry to request access.
