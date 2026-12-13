@@ -14,6 +14,21 @@ pip install inglehob-sdk
 
 ## Quick Start
 
+### Option 1: Environment variables (recommended for cloud / Docker / Kubernetes / AWS Lambda)
+
+```powershell
+$env:INGLEHOB_PASSPORT='{"profile":{"agent_id":"agent-1","name":"Agent One","status":"active"},"sig":"...","agent_pubkey_pem":"..."}'
+$env:INGLEHOB_PRIVATE_KEY='-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----'
+```
+
+```python
+from inglehob_sdk import SecureClient
+
+client = SecureClient()  # loads from INGLEHOB_PASSPORT and INGLEHOB_PRIVATE_KEY
+```
+
+### Option 2: File paths (local development)
+
 ```python
 from inglehob_sdk import SecureClient
 
@@ -39,17 +54,13 @@ response = client.secure_request(
 print("Gateway response:", response.status_code)
 ```
 
-Run the bundled example:
 
-```powershell
-python examples\quickstart_agent.py
-    --gateway-url https://gateway.inglehob.example
-    --control-plane-url https://control-plane.inglehob.example
-    --passport path\to\agent-passport.json
-    --key path\to\agent-private-key.pem
-```
 
-> Replace `gateway.inglehob.example` with your deployment URL (e.g. `https://api.inglehob.dev`) or set the `INGLEHOB_URL` environment variable. URLs in examples are placeholders.
+> Replace `gateway.inglehob.example` with your deployment URL (e.g. `https://api.inglehob.dev`). URLs in examples are placeholders.
+
+## Security
+
+Never commit `.env` files or private keys to version control. Use environment variables or a secrets manager (e.g. AWS Secrets Manager, HashiCorp Vault) to inject `INGLEHOB_PRIVATE_KEY` at runtime.
 
 ## Access
 

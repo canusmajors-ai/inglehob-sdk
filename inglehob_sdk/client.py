@@ -9,12 +9,13 @@ The canonical signed message follows the format::
 
     INGLEHOB-AUTH-v1:<agent_id>:<nonce>:<timestamp>
 
-matching the IngleHob Gateway verification logic.
+matching the Go Gateway verification logic at ``gateway/main.go``.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import secrets
 import time
 from typing import Any, Dict, Optional
@@ -32,6 +33,7 @@ AUTH_PREFIX = "INGLEHOB-AUTH-v1"
 # Protocol version advertised to the Gateway.
 PROTOCOL_VERSION = "v2"
 # Scope syntax: lowercase snake_case identifiers, e.g. "read_data", "write_data".
+# Must match the permission_scope handling in the Python Control Plane (app.py).
 VALID_SCOPE_PATTERN = r"^[a-z][a-z0-9_]*$"
 # Max request size in bytes, matching the Go Gateway BodyLimit and Flask MAX_CONTENT_LENGTH.
 MAX_REQUEST_SIZE = 10 * 1024  # 10KB
@@ -45,27 +47,32 @@ class SecureClient:
     """Client for making cryptographically authenticated requests to IngleHob.
 
     Each request is signed with the agent's Ed25519 private key to prove
-    possession of the identity bound to the passport.  The IngleHob Gateway
-    verifies the signature, checks nonce freshness (anti-replay), and enforces
-    revocation before forwarding to the Control Plane.
+    possession of the identity bound to the passport.  The Go Gateway verifies
+    the signature, checks nonce freshness (anti-replay), and consults the Redis
+    revocation cache before forwarding to the Control Plane.
 
     Args:
         passport_path: Filesystem path to the issued passport JSON file.
+            If omitted, reads the ``INGLEHOB_PASSPORT`` environment variable
+            (a JSON string) instead.
         private_key_path: Filesystem path to the agent's Ed25519 private key PEM.
-        gateway_url: Optional base URL of the IngleHob Gateway
-            (e.g. ``https://gateway.inglehob.example``).
+            If omitted, reads the ``INGLEHOB_PRIVATE_KEY`` environment variable
+            instead.
+        gateway_url: Optional base URL of the Go Gateway
+            (e.g. ``http://127.0.0.1:8080``).
         control_plane_url: Optional base URL of the Python Control Plane
-            (e.g. ``https://control-plane.inglehob.example``), used for verification helper calls.
+            (e.g. ``http://127.0.0.1:5000``), used for verification helper calls.
 
     Raises:
-        ConfigurationError: If the passport or private key cannot be loaded.
+        ConfigurationError: If the passport or private key cannot be loaded
+            (missing path and missing env var, or malformed env var).
         AuthenticationError: If the private key is not an Ed25519 key.
     """
 
     def __init__(
         self,
-        passport_path: str,
-        private_key_path: str,
+        passport_path: Optional[str] = None,
+        private_key_path: Optional[str] = None,
         gateway_url: Optional[str] = None,
         control_plane_url: Optional[str] = None,
     ) -> None:
@@ -88,36 +95,65 @@ class SecureClient:
         self._session.mount("http://", adapter)
         self._session.mount("https://", adapter)
 
-        # Load passport JSON.
-        try:
-            with open(passport_path, "r", encoding="utf-8") as f:
-                self.passport: Dict[str, Any] = json.load(f)
-        except FileNotFoundError as exc:
-            raise ConfigurationError(f"Passport file not found: {passport_path}") from exc
-        except json.JSONDecodeError as exc:
-            raise ConfigurationError(f"Invalid JSON in passport file: {passport_path}") from exc
-        except OSError as exc:
-            raise ConfigurationError(f"Cannot read passport file: {passport_path}") from exc
+        # Load passport JSON: path arg > INGLEHOB_PASSPORT env var > ConfigurationError.
+        if passport_path is not None:
+            try:
+                with open(passport_path, "r", encoding="utf-8") as f:
+                    self.passport: Dict[str, Any] = json.load(f)
+            except FileNotFoundError as exc:
+                raise ConfigurationError(f"Passport file not found: {passport_path}") from exc
+            except json.JSONDecodeError as exc:
+                raise ConfigurationError(f"Invalid JSON in passport file: {passport_path}") from exc
+            except OSError as exc:
+                raise ConfigurationError(f"Cannot read passport file: {passport_path}") from exc
+        else:
+            passport_env = os.getenv("INGLEHOB_PASSPORT")
+            if passport_env is None:
+                raise ConfigurationError(
+                    "Provide passport_path/private_key_path or set "
+                    "INGLEHOB_PASSPORT/INGLEHOB_PRIVATE_KEY environment variables."
+                )
+            try:
+                self.passport: Dict[str, Any] = json.loads(passport_env.strip())
+            except (json.JSONDecodeError, ValueError) as exc:
+                raise ConfigurationError(
+                    "Invalid INGLEHOB_PASSPORT environment variable: must be valid JSON."
+                ) from exc
 
         self.profile: Dict[str, Any] = self.passport.get("profile", {})
         self.agent_id: str = self.profile.get("agent_id", "")
 
-        # Load Ed25519 private key PEM.
-        try:
-            with open(private_key_path, "rb") as f:
-                private_key = serialization.load_pem_private_key(f.read(), password=None)
-        except FileNotFoundError as exc:
-            raise ConfigurationError(
-                f"Private key file not found: {private_key_path}"
-            ) from exc
-        except (ValueError, TypeError) as exc:
-            raise ConfigurationError(
-                f"Invalid private key PEM in {private_key_path}: {exc}"
-            ) from exc
-        except OSError as exc:
-            raise ConfigurationError(
-                f"Cannot read private key file: {private_key_path}"
-            ) from exc
+        # Load Ed25519 private key PEM: path arg > INGLEHOB_PRIVATE_KEY env var > ConfigurationError.
+        if private_key_path is not None:
+            try:
+                with open(private_key_path, "rb") as f:
+                    private_key = serialization.load_pem_private_key(f.read(), password=None)
+            except FileNotFoundError as exc:
+                raise ConfigurationError(
+                    f"Private key file not found: {private_key_path}"
+                ) from exc
+            except (ValueError, TypeError) as exc:
+                raise ConfigurationError(
+                    f"Invalid private key PEM in {private_key_path}: {exc}"
+                ) from exc
+            except OSError as exc:
+                raise ConfigurationError(
+                    f"Cannot read private key file: {private_key_path}"
+                ) from exc
+        else:
+            private_key_env = os.getenv("INGLEHOB_PRIVATE_KEY")
+            if private_key_env is None:
+                raise ConfigurationError(
+                    "Provide passport_path/private_key_path or set "
+                    "INGLEHOB_PASSPORT/INGLEHOB_PRIVATE_KEY environment variables."
+                )
+            try:
+                pem_bytes = private_key_env.replace("\\n", "\n").strip().encode("utf-8")
+                private_key = serialization.load_pem_private_key(pem_bytes, password=None)
+            except (ValueError, TypeError) as exc:
+                raise ConfigurationError(
+                    "Invalid INGLEHOB_PRIVATE_KEY environment variable: must be valid PEM."
+                ) from exc
 
         if not isinstance(private_key, Ed25519PrivateKey):
             raise AuthenticationError("Private key must be an Ed25519 key")
@@ -267,3 +303,8 @@ class SecureClient:
         except requests.RequestException:  # pragma: no cover - network
             pass
         return None
+
+        if not isinstance(private_key, Ed25519PrivateKey):
+            raise AuthenticationError("Private key must be an Ed25519 key")
+
+        self.private_key: Ed25519PrivateKey = private_key
